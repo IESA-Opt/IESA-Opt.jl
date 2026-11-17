@@ -3997,8 +3997,30 @@ function _has_direct_result_files(dir::AbstractString)
     return any(name -> isfile(joinpath(dir, name)) && lowercase(splitext(name)[2]) == ".parquet", readdir(dir))
 end
 
+# Summaries of saved runs, kept until the run's folder or results database changes. A listing used to open the result databases of
+# every saved run (three tables each) on every request; with ~350 runs that took 45-70 s and ~7 GB of native DuckDB memory that
+# Julia's GC does not see, so a second request (the compare pages retry and several tabs ask) was OOM-killed: exit 137, and the
+# gateway answered 502 for every Opt run list. Now only new or changed runs are opened.
+const _OUTPUT_SUMMARY_CACHE = Dict{String,Tuple{Float64,Int,Dict{String,Any}}}()
+const _OUTPUT_SUMMARY_LOCK = ReentrantLock()
+
+function _output_summary_cached(dir::AbstractString)
+    db = _result_db_path(dir)
+    sig = (stat(dir).mtime, isfile(db) ? Int(filesize(db)) : 0)
+    cached = lock(_OUTPUT_SUMMARY_LOCK) do
+        get(_OUTPUT_SUMMARY_CACHE, String(dir), nothing)
+    end
+    cached !== nothing && cached[1] == sig[1] && cached[2] == sig[2] && return (cached[3], false)
+    summary = _output_run_summary(dir)
+    lock(_OUTPUT_SUMMARY_LOCK) do
+        _OUTPUT_SUMMARY_CACHE[String(dir)] = (sig[1], sig[2], summary)
+    end
+    return (summary, true)
+end
+
 function _list_output_runs()
     runs = Vector{Dict{String,Any}}()
+    opened = 0
     for root in _output_roots()
         isdir(root) || continue
         local names
@@ -4012,7 +4034,9 @@ function _list_output_runs()
             try
                 isdir(dir) || continue
                 _has_direct_result_files(dir) || continue
-                push!(runs, _output_run_summary(dir))
+                summary, fresh = _output_summary_cached(dir)
+                fresh && (opened += 1)
+                push!(runs, summary)
             catch
                 # Skip folders that can't currently be summarized (e.g., temporarily
                 # locked files on Windows after a recent close). They will reappear on
@@ -4021,6 +4045,8 @@ function _list_output_runs()
             end
         end
     end
+    # One collection after a listing that opened many databases (not one per query, see _read_duckdb_table_df).
+    opened > 20 && GC.gc()
     sort!(runs; by = run -> get(run, "modifiedAt", ""), rev = true)
     return runs
 end
@@ -4344,17 +4370,20 @@ function _result_file_names(out_dir::AbstractString)
     return sort([name for name in readdir(out_dir) if isfile(joinpath(out_dir, name)) && lowercase(splitext(name)[2]) == ".parquet"])
 end
 
-function _read_result_df(out_dir::AbstractString, table_name::AbstractString)
+function _read_result_df(out_dir::AbstractString, table_name::AbstractString; limit::Union{Int,Nothing} = nothing)
     db_path = _result_db_path(out_dir)
     if isfile(db_path)
-        df = _read_duckdb_table_df(db_path, table_name)
+        df = _read_duckdb_table_df(db_path, table_name; limit = limit)
         isempty(df) || return df
     end
     return _read_parquet_df(joinpath(out_dir, table_name * ".parquet"))
 end
 
+# The limit goes into the SQL query as well as into _df_rows: _list_output_runs() reads the first row of three tables for every
+# saved run (limit 1), and loading each whole table first made /api/outputs use ~7 GB with a few hundred runs on disk, so two
+# overlapping requests were OOM-killed (exit 137) and the gateway answered 502 for every Opt run list.
 function _read_result_table_rows(out_dir::AbstractString, table_name::AbstractString, limit::Int)
-    return _df_rows(_read_result_df(out_dir, table_name), limit)
+    return _df_rows(_read_result_df(out_dir, table_name; limit = limit), limit)
 end
 
 # _period_summary_payload/_emissions_payload each read 6-7 tables from the
@@ -4410,8 +4439,8 @@ function _with_shared_duckdb_connection(f::Function, out_dir::AbstractString)
     end
 end
 
-function _read_duckdb_table_df(db_path::AbstractString, table_name::AbstractString)
-    query = "SELECT * FROM $(_duckdb_quote_identifier(table_name))"
+function _read_duckdb_table_df(db_path::AbstractString, table_name::AbstractString; limit::Union{Int,Nothing} = nothing)
+    query = "SELECT * FROM $(_duckdb_quote_identifier(table_name))" * (limit === nothing ? "" : " LIMIT $(max(limit, 0))")
     active_con = _active_duckdb_write_connection(db_path)
     if active_con !== nothing
         try
@@ -4424,6 +4453,15 @@ function _read_duckdb_table_df(db_path::AbstractString, table_name::AbstractStri
     con = nothing
     try
         con = _duckdb_connect(db_path; readonly = true)
+        if limit !== nothing
+            # Listing path (first row of a table): a default DuckDB instance starts a thread pool sized to the machine and may
+            # use 80% of RAM, for a one-row read. Bound it.
+            try
+                _duckdb_execute!(con, "SET threads=1")
+                _duckdb_execute!(con, "SET memory_limit='128MB'")
+            catch
+            end
+        end
         return _duckdb_query_df(con, query)
     catch
         return DataFrames.DataFrame()
