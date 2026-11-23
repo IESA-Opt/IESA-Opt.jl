@@ -242,6 +242,11 @@ Base.@kwdef mutable struct ModelParams
 
     # ---------------------------------------------------------- Cost data
     inv_cost::Dict{Tuple{Symbol,Int},Float64}  = Dict()
+    # Investments made BEFORE this run's first solved period by earlier legs of a Sim<->Opt handoff chain (key: (tech, invest period) -> investment, in
+    # stock units). They are sunk, so they never change what Opt decides, but their capital cost (investment * inv_cost * CRF, for the rest of their
+    # economic life) is part of the fleet's cost and is added to the objective and to cost_breakdown ("capex_inherited"). Loaded from the table
+    # `fleet_vintage` (key1 = tech, key2 = period, value = investment) by the generic dict fallback; empty for an ordinary run.
+    fleet_vintage::Dict{Tuple{Symbol,Int},Float64} = Dict()
     fom_cost::Dict{Tuple{Symbol,Int},Float64}  = Dict()
     vom_cost::Dict{Tuple{Symbol,Int},Float64}  = Dict()
     salvage_cost::Dict{Tuple{Symbol,Int},Float64} = Dict()

@@ -71,6 +71,21 @@ function add_objective!(m::JuMP.Model, vars::AnnualVars, md::ModelData)
             coef == 0.0 || add_to_expression!(obj, coef, ci[t_inv, jp])
         end
 
+        # ── Inherited CAPEX (handoff continuity): investments made before this run's first solved period by earlier legs of a handoff chain
+        # (p.fleet_vintage) are sunk, so this is a constant and does not change any decision, but it is part of the fleet's cost: charged like the
+        # run's own investments (InvMat_lifeTime window, inv_cost of the investment period, CRF, discount factor). A vintage in a period this run solves
+        # itself (jp in pss) is not inherited: Opt re-decides it.
+        for ((t_inv, jp), amount) in p.fleet_vintage
+            jp in pss && continue
+            t_inv in tech || continue
+            w = get(p.InvMat_lifeTime, (t_inv, jp, ps), 0.0)
+            w == 0.0 && continue
+            cost = get(p.inv_cost, (t_inv, jp), 0.0)
+            crf = get(p.CRF, t_inv, 0.0)
+            (cost == 0.0 || crf == 0.0) && continue
+            add_to_expression!(obj, sdf * w * amount * cost * crf)
+        end
+
         # ── Retrofit CAPEX: sum[(t,jp), InvMat_lifeTime(t,jp,ps) *
         #     sum[it, retrofitting(it,t,ps) * CRF(t) * (retrofit_cost(it,t,ps) + p_eps)]]
         # Note: IESA-Opt 1.0 uses retrofitting(it,t,ps) (current period ps), not jp.

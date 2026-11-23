@@ -61,6 +61,7 @@ function write_parquet_results(rr::RunResult, vars::AnnualVars, md::ModelData,
     annual_writers = Dict{Symbol,Function}(
         :tech_use            => write_tech_use_parquet,
         :techStock           => write_techStock_parquet,
+        :cap_investments     => write_cap_investments_parquet,
         :totalCosts          => write_totalCosts_parquet,
         :CO2_price           => write_CO2_price_parquet,
         :cost_breakdown      => write_cost_breakdown_parquet,
@@ -165,6 +166,7 @@ function write_duckdb_results(rr::RunResult, vars::AnnualVars, md::ModelData,
         annual_writers = Dict{Symbol,Function}(
             :tech_use            => write_tech_use_parquet,
             :techStock           => write_techStock_parquet,
+            :cap_investments     => write_cap_investments_parquet,
             :totalCosts          => write_totalCosts_parquet,
             :CO2_price           => write_CO2_price_parquet,
             :cost_breakdown      => write_cost_breakdown_parquet,
@@ -499,6 +501,25 @@ function write_techStock_parquet(vars::AnnualVars, md::ModelData, path::Abstract
     return _write_table(df, path)
 end
 
+function write_cap_investments_parquet(vars::AnnualVars, md::ModelData, path::AbstractString)
+    techs = md.sets.technologies
+    periods = md.sets.periods_solve
+    n = length(techs) * length(periods)
+    tech_col = Vector{String}(undef, n)
+    period_col = Vector{Int}(undef, n)
+    value_col = Vector{Float64}(undef, n)
+    tech_names = string.(techs)
+    i = 0
+    @inbounds for (tech_i, t) in pairs(techs), ps in periods
+        i += 1
+        tech_col[i] = tech_names[tech_i]
+        period_col[i] = ps
+        value_col[i] = Float64(value(vars.cap_investments[t, ps]))
+    end
+    df = DataFrames.DataFrame(tech = tech_col, period = period_col, value = value_col; copycols = false)
+    return _write_table(df, path)
+end
+
 function write_totalCosts_parquet(vars::AnnualVars, md::ModelData, path::AbstractString, objective_value::Real)
     ps = length(md.sets.periods_solve) == 1 ? only(md.sets.periods_solve) : 0
     df = DataFrames.DataFrame(period = [ps], value = [Float64(objective_value)]; copycols = false)
@@ -812,6 +833,18 @@ function write_cost_breakdown_parquet(vars::AnnualVars, md::ModelData, path::Abs
                 capex += sdf * w * _solvalue(vars.cap_investments[t, jp]) * cost * crf
             end
             _push_cost!(tech_col, period_col, component_col, cost_col, t, ps, "capex", capex)
+
+            # Capital cost of the investments inherited from earlier legs of a handoff chain (p.fleet_vintage), same formula as the objective.
+            inherited = 0.0
+            for jp in sort(unique(last(k) for k in keys(p.fleet_vintage) if first(k) == t))
+                jp in s.periods_solve && continue
+                w = get(p.InvMat_lifeTime, (t, jp, ps), 0.0)
+                w == 0.0 && continue
+                cost = get(p.inv_cost, (t, jp), 0.0)
+                (cost == 0.0 || crf == 0.0) && continue
+                inherited += sdf * w * p.fleet_vintage[(t, jp)] * cost * crf
+            end
+            _push_cost!(tech_col, period_col, component_col, cost_col, t, ps, "capex_inherited", inherited)
 
             retrofit = 0.0
             w_lifetime = get(lifetime_weight, (t, ps), 0.0)
