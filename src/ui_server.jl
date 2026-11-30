@@ -4960,8 +4960,22 @@ function _period_summary_payload(out_dir::AbstractString)
         # Best-effort like primary energy above.
     end
 
+    # Lump-sum cost of what is built per period, B EUR (new_build_cost, see write_new_build_cost_parquet). Runs from before that
+    # table existed send an empty list and the page says so.
+    new_build_by_period = Vector{Dict{String,Any}}()
+    try
+        nb = _read_result_df(con, out_dir, "new_build_cost")
+        if !isempty(nb) && all(c in names(nb) for c in ["period", "value"])
+            g = DataFrames.combine(DataFrames.groupby(nb, :period), :value => sum => :value)
+            sort!(g, :period)
+            new_build_by_period = _df_rows(g, 200)
+        end
+    catch
+    end
+
     Dict{String,Any}(
         "costByPeriod" => cost_by_period,
+        "newBuildByPeriod" => new_build_by_period,
         "techMixByPeriod" => tech_mix_by_period,
         "emissionsByPeriod" => emissions_by_period,
         "primaryByPeriod" => primary_by_period,

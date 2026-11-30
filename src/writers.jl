@@ -62,6 +62,7 @@ function write_parquet_results(rr::RunResult, vars::AnnualVars, md::ModelData,
         :tech_use            => write_tech_use_parquet,
         :techStock           => write_techStock_parquet,
         :cap_investments     => write_cap_investments_parquet,
+        :new_build_cost      => write_new_build_cost_parquet,
         :totalCosts          => write_totalCosts_parquet,
         :CO2_price           => write_CO2_price_parquet,
         :cost_breakdown      => write_cost_breakdown_parquet,
@@ -167,6 +168,7 @@ function write_duckdb_results(rr::RunResult, vars::AnnualVars, md::ModelData,
             :tech_use            => write_tech_use_parquet,
             :techStock           => write_techStock_parquet,
             :cap_investments     => write_cap_investments_parquet,
+            :new_build_cost      => write_new_build_cost_parquet,
             :totalCosts          => write_totalCosts_parquet,
             :CO2_price           => write_CO2_price_parquet,
             :cost_breakdown      => write_cost_breakdown_parquet,
@@ -515,6 +517,26 @@ function write_cap_investments_parquet(vars::AnnualVars, md::ModelData, path::Ab
         tech_col[i] = tech_names[tech_i]
         period_col[i] = ps
         value_col[i] = Float64(value(vars.cap_investments[t, ps]))
+    end
+    df = DataFrames.DataFrame(tech = tech_col, period = period_col, value = value_col; copycols = false)
+    return _write_table(df, path)
+end
+
+# Lump-sum cost of what is built in each period (build quantity x overnight cost, no annuity, no social
+# discounting), in B EUR. This is the annual-spending view that CBS gross fixed capital formation reports;
+# cost_breakdown's "capex" is an annuity charge on every vintage still alive and is not. The first period of a
+# run books the base-year fleet as investment, so it is not real new build.
+function write_new_build_cost_parquet(vars::AnnualVars, md::ModelData, path::AbstractString)
+    techs = md.sets.technologies
+    periods = md.sets.periods_solve
+    tech_col = String[]
+    period_col = Int[]
+    value_col = Float64[]
+    for t in techs, ps in periods
+        cost = get(md.params.inv_cost, (t, ps), 0.0)
+        push!(tech_col, string(t))
+        push!(period_col, ps)
+        push!(value_col, cost == 0.0 ? 0.0 : Float64(_solvalue(vars.cap_investments[t, ps])) * cost / 1000)
     end
     df = DataFrames.DataFrame(tech = tech_col, period = period_col, value = value_col; copycols = false)
     return _write_table(df, path)
