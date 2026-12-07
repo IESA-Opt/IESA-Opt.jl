@@ -888,6 +888,33 @@ function _mga_preview(body)
     )
 end
 
+# A campaign's name and launch settings, saved beside its direction folders as Output_Batch/<id>.meta.json:
+# UI_MGA_CAMPAIGNS is in memory only, so without this a restart loses both (the name carries the run-set tag and
+# the cost slack decides which comparison group the campaign belongs to). A file, not "<id>__..." folder, so
+# _disk_mga_groups never mistakes it for a direction.
+_mga_meta_path(id::AbstractString) = joinpath(_repo_root(), "Output_Batch", "$(id).meta.json")
+
+function _write_mga_meta(id::AbstractString, cfg)
+    try
+        mkpath(dirname(_mga_meta_path(id)))
+        write(_mga_meta_path(id), JSON3.write(Dict("name" => cfg["name"], "costSlack" => cfg["costSlack"],
+            "periods" => cfg["periods"], "directions" => cfg["directions"], "solver" => cfg["solver"],
+            "solveMethod" => cfg["solveMethod"])))
+    catch err
+        @warn "Could not save MGA campaign metadata" id exception = err
+    end
+end
+
+function _read_mga_meta(id::AbstractString)
+    path = _mga_meta_path(id)
+    isfile(path) || return Dict{String,Any}()
+    try
+        return Dict{String,Any}(String(k) => v for (k, v) in pairs(JSON3.read(read(path, String))))
+    catch
+        return Dict{String,Any}()
+    end
+end
+
 function _mga_run(body)
     preview = _mga_preview(body)
     cfg = preview["config"]
@@ -939,6 +966,7 @@ function _mga_run(body)
         "results" => Vector{Dict{String,Any}}(),
         "done" => false,
     )
+    _write_mga_meta(id, cfg)
     lock(UI_MGA_LOCK)
     try
         UI_MGA_CAMPAIGNS[id] = snap
@@ -1189,9 +1217,9 @@ function _disk_mga_groups()
 end
 
 # Lightweight campaign summary for a disk-only-discovered campaign, in the
-# same shape _mga_campaigns' in-memory branch produces - fields this process
-# never recorded (solver, solveMethod, costSlack: none of that is written to
-# any result table) are left absent rather than guessed at zero, so the
+# same shape _mga_campaigns' in-memory branch produces. Name, solver and
+# costSlack come from the campaign's .meta.json; for a campaign without one
+# they are left absent rather than guessed at zero, so the
 # frontend's own Number.isFinite checks correctly treat them as unknown
 # instead of a misleading "0%"/empty string.
 function _disk_mga_campaign_row(id::AbstractString, dirnames::Vector{String})
@@ -1205,9 +1233,10 @@ function _disk_mga_campaign_row(id::AbstractString, dirnames::Vector{String})
     end
     started = isempty(mtimes) ? 0.0 : minimum(mtimes)
     has_baseline = any(n -> endswith(n, "__baseline"), dirnames)
+    meta = _read_mga_meta(id)
     return Dict{String,Any}(
         "id" => id,
-        "name" => id,
+        "name" => String(get(meta, "name", id)),
         "state" => "completed",
         "stage" => "",
         "phase" => "",
@@ -1218,10 +1247,10 @@ function _disk_mga_campaign_row(id::AbstractString, dirnames::Vector{String})
         "completed_at" => started,
         "done" => true,
         "result_count" => length(dirnames),
-        "solver" => "",
-        "solveMethod" => "",
+        "solver" => String(get(meta, "solver", "")),
+        "solveMethod" => String(get(meta, "solveMethod", "")),
         "directions" => length(dirnames) - (has_baseline ? 1 : 0),
-        "costSlack" => missing,
+        "costSlack" => get(meta, "costSlack", missing),
     )
 end
 
@@ -1311,10 +1340,13 @@ function _disk_mga_result(id::AbstractString, dirnames::Vector{String})
         push!(results, row)
     end
     period_val = isempty(periods_str) ? nothing : tryparse(Int, strip(first(split(periods_str, ","))))
-    cfg = Dict{String,Any}("periods" => period_val === nothing ? Any[] : Any[period_val], "costSlack" => _disk_mga_infer_cost_slack(results))
+    meta = _read_mga_meta(id)
+    # The saved launch value wins; inferring from costs is only for campaigns without metadata.
+    slack = haskey(meta, "costSlack") ? meta["costSlack"] : _disk_mga_infer_cost_slack(results)
+    cfg = Dict{String,Any}("periods" => period_val === nothing ? Any[] : Any[period_val], "costSlack" => slack)
     return Dict{String,Any}(
         "ok" => true,
-        "campaign" => Dict{String,Any}("name" => id, "id" => id),
+        "campaign" => Dict{String,Any}("name" => String(get(meta, "name", id)), "id" => id),
         "config" => cfg,
         "groups" => Dict{String,Any}[],
         "oracleTrace" => Any[],
