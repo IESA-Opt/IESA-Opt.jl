@@ -4593,6 +4593,10 @@ function _period_summary_payload(out_dir::AbstractString)
     return _with_shared_duckdb_connection(out_dir) do con
     df = _read_result_df(con, out_dir, "cost_breakdown")
     cost_by_period = Vector{Dict{String,Any}}()
+    # Revenue booked for exports (cost_breakdown component "Electricity export", negative). Sim books export revenue
+    # on all its energy exports and Opt only on electricity, so compare-spread's like-for-like cost charts take it
+    # out of both. Same unit and column as cost_by_period; costByPeriod itself still includes it.
+    export_revenue_by_period = Vector{Dict{String,Any}}()
     tech_mix_by_period = Vector{Dict{String,Any}}()
     top_tech_by_cost = Vector{Dict{String,Any}}()
     # cost_MEUR is NPV (discounted); Sim's system_costs (what
@@ -4658,6 +4662,14 @@ function _period_summary_payload(out_dir::AbstractString)
         grouped = DataFrames.combine(DataFrames.groupby(df, :period), cost_col => sum => :value)
         sort!(grouped, :period)
         cost_by_period = _df_rows(grouped, 200)
+        if "component" in names(df)
+            export_rows = df[occursin.("export", lowercase.(string.(df.component))), :]
+            if !isempty(export_rows)
+                export_grouped = DataFrames.combine(DataFrames.groupby(export_rows, :period), cost_col => sum => :value)
+                sort!(export_grouped, :period)
+                export_revenue_by_period = _df_rows(export_grouped, 200)
+            end
+        end
     end
 
     # Technology mix and the top-technologies table both switched from
@@ -5007,6 +5019,7 @@ function _period_summary_payload(out_dir::AbstractString)
 
     Dict{String,Any}(
         "costByPeriod" => cost_by_period,
+        "exportRevenueByPeriod" => export_revenue_by_period,
         "newBuildByPeriod" => new_build_by_period,
         "techMixByPeriod" => tech_mix_by_period,
         "emissionsByPeriod" => emissions_by_period,
