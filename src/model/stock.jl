@@ -209,6 +209,15 @@ function add_stock_constraints!(m::JuMP.Model, vars::AnnualVars, md::ModelData)
         tmax > 0 || continue
         tr in tech || continue
         for ps in pss
+            # A period whose stock is pinned (techStock_min == techStock_max, e.g.
+            # the real 2022/2025 stocks) has no investment choice left: the data
+            # already says how much is built. Capping the build there only makes
+            # the model infeasible when the real step is larger than the pace
+            # allows (Solar PV - Rest: 10.24 -> 17.62 GW in the 3-year 2025
+            # period vs 10 x 0.6), so the deployment cap skips pinned periods.
+            lo = get(p.techStock_min, (tr, ps), nothing)
+            hi = get(p.techStock_max, (tr, ps), nothing)
+            (lo !== nothing && hi !== nothing && isapprox(lo, hi; rtol=1e-9, atol=1e-9)) && continue
             @constraint(m,
                 ci[tr, ps] <= tmax * get(p.period_span, ps, 1),
                 base_name = "techInv[$(tr),$(ps)]")
